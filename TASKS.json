@@ -1,25 +1,18 @@
 {
   "slices": [
     {
-      "id": "slice-1-telemetry-core",
-      "title": "Add zero-dependency TelemetryRecorder for events.jsonl, trace.jsonl, and RED metrics.json",
-      "requirements": ["REQ-OBS-1", "REQ-OBS-2"],
-      "acceptanceTest": "cargo test --test observability_telemetry",
-      "allowedPaths": ["src/observability.rs", "src/lib.rs", "tests/observability_telemetry.rs"]
+      "id": "slice-1-skill-and-installer",
+      "title": "Author embedded skills/agent-loop/SKILL.md and pure-Rust skill_installer module",
+      "requirements": ["REQ-SKILL-1", "REQ-SKILL-2"],
+      "acceptanceTest": "cargo test --test skill_installer",
+      "allowedPaths": ["skills/agent-loop/SKILL.md", "src/skill_installer.rs", "src/lib.rs", "tests/skill_installer.rs"]
     },
     {
-      "id": "slice-2-loop-instrumentation",
-      "title": "Instrument run_autonomous_loop with structured events, spans, and RED metrics",
-      "requirements": ["REQ-OBS-3"],
-      "acceptanceTest": "cargo test --test observability_loop",
-      "allowedPaths": ["src/loop_harness.rs", "src/decision_packet.rs", "tests/observability_loop.rs"]
-    },
-    {
-      "id": "slice-3-inspect-cli",
-      "title": "Add agent-loop inspect CLI command for human and agent run investigation",
-      "requirements": ["REQ-OBS-4"],
-      "acceptanceTest": "cargo test --test observability_inspect",
-      "allowedPaths": ["src/inspect.rs", "src/lib.rs", "src/main.rs", "tests/observability_inspect.rs"]
+      "id": "slice-2-cli-help-and-skill-commands",
+      "title": "Add --help/help and install-skill/uninstall-skill subcommands to agent-loop CLI",
+      "requirements": ["REQ-SKILL-3"],
+      "acceptanceTest": "cargo test --test cli_help_and_skill",
+      "allowedPaths": ["src/main.rs", "tests/cli_help_and_skill.rs"]
     }
   ]
 }
