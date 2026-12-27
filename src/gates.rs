@@ -666,7 +666,16 @@ pub fn run_floor_guard(
         {
             findings.push(("unfinished-work".into(), format!("{}:{}", f, ln)));
         }
-        if skips.iter().any(|s| code_only.contains(s)) || text.trim().starts_with("#[ignore") {
+        if is_test_file(f)
+            && (skips.iter().any(|s| {
+                if let Some(pos) = code_only.find(s) {
+                    let starts_alpha = s.as_bytes()[0].is_ascii_alphabetic();
+                    !starts_alpha || pos == 0 || !code_only.as_bytes()[pos - 1].is_ascii_alphanumeric()
+                } else {
+                    false
+                }
+            }) || text.trim().starts_with("#[ignore"))
+        {
             findings.push(("test-made-easier".into(), format!("{}:{}", f, ln)));
         }
     }
