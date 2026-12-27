@@ -187,6 +187,63 @@ fn build_working_diff_including_untracked(worktree_dir: &Path) -> String {
     truncate_payload(&parts.join("\n"))
 }
 
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    // Howard Hinnant's civil-from-days algorithm (UTC YYYY-MM-DD, zero dependencies).
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    (year, m as u32, d as u32)
+}
+
+fn generate_readable_run_id(repo_dir: &Path) -> String {
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = dur.as_secs() as i64;
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    let hh = rem / 3600;
+    let mm = (rem % 3600) / 60;
+    let ss = rem % 60;
+    let short_hex = format!("{:04x}", (dur.subsec_nanos() ^ (secs as u32)) & 0xffff);
+
+    let raw_slug = fs::read_to_string(repo_dir.join("SPEC.md"))
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .map(|l| l.trim())
+                .find(|l| l.starts_with("# "))
+                .map(|l| l.trim_start_matches("# ").to_string())
+        })
+        .unwrap_or_else(|| "run".into());
+
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in raw_slug.to_ascii_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch);
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+        if slug.len() >= 28 {
+            break;
+        }
+    }
+    let slug = slug.trim_matches('-');
+    let slug = if slug.is_empty() { "run" } else { slug };
+    format!("{:04}{:02}{:02}-{:02}{:02}{:02}-{}-{}", y, m, d, hh, mm, ss, slug, short_hex)
+}
+
 pub fn run_autonomous_loop(
     cfg: &LoopConfig,
     worker: &dyn LoopWorker,
@@ -194,13 +251,10 @@ pub fn run_autonomous_loop(
     auditor_runner: &dyn AuditorRunner,
 ) -> LoopOutcome {
     let start = Instant::now();
-    let run_id = cfg.run_id.clone().unwrap_or_else(|| {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        format!("run-{}", nanos)
-    });
+    let run_id = cfg
+        .run_id
+        .clone()
+        .unwrap_or_else(|| generate_readable_run_id(&cfg.repo_dir));
     if !run_id
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
@@ -737,6 +791,7 @@ pub fn run_autonomous_loop(
                 let commit_sha = git(&worktree_dir, &["rev-parse", "HEAD"]).stdout;
                 slice_summaries.push(SliceSummary {
                     id: slice.id.clone(),
+                    title: slice.title.clone(),
                     requirements: slice.requirements.clone(),
                     acceptance_test: slice.acceptance_test.clone(),
                     research_completed,
@@ -988,6 +1043,7 @@ pub fn run_autonomous_loop(
         branch: branch.clone(),
         worktree_dir: worktree_dir.clone(),
         base_sha,
+        spec_text: spec_text.clone(),
         contract_hashes: trusted_hashes,
         slices: slice_summaries,
         final_gates,

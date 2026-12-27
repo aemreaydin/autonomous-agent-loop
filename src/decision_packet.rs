@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -9,6 +9,7 @@ use crate::json::JsonValue;
 #[derive(Debug, Clone)]
 pub struct SliceSummary {
     pub id: String,
+    pub title: String,
     pub requirements: Vec<String>,
     pub acceptance_test: String,
     pub research_completed: bool,
@@ -27,6 +28,7 @@ pub struct RunSummary {
     pub branch: String,
     pub worktree_dir: PathBuf,
     pub base_sha: String,
+    pub spec_text: String,
     pub contract_hashes: BTreeMap<String, String>,
     pub slices: Vec<SliceSummary>,
     pub final_gates: AllGatesResult,
@@ -58,9 +60,22 @@ pub struct DecisionPacketOutput {
 }
 
 #[derive(Debug, Clone, Default)]
+pub struct FileDelta {
+    pub path: String,
+    pub is_new: bool,
+    pub added_loc: usize,
+    pub removed_loc: usize,
+    pub symbols: Vec<String>,
+    pub imports: Vec<String>,
+    pub artifacts_written: Vec<String>,
+    pub artifacts_read: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct DiffSurfaceAnalysis {
     pub added_files: Vec<String>,
     pub modified_files: Vec<String>,
+    pub file_deltas: BTreeMap<String, FileDelta>,
     pub added_loc: usize,
     pub removed_loc: usize,
     pub has_migrations_or_config: bool,
@@ -68,6 +83,53 @@ pub struct DiffSurfaceAnalysis {
     pub api_delta_snippets: Vec<String>,
     pub security_snippets: Vec<String>,
     pub test_behavior_snippets: Vec<String>,
+}
+
+fn extract_crate_module_from_use(line: &str) -> Option<String> {
+    let rest = line.trim().strip_prefix("use crate::")?;
+    let mod_name: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    if mod_name.is_empty() {
+        None
+    } else {
+        Some(format!("src/{}.rs", mod_name))
+    }
+}
+
+fn extract_agent_loop_module_from_use(line: &str) -> Option<String> {
+    let rest = line.trim().strip_prefix("use agent_loop::")?;
+    let mod_name: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    if mod_name.is_empty() {
+        None
+    } else {
+        Some(format!("src/{}.rs", mod_name))
+    }
+}
+
+fn extract_symbol_name(trimmed: &str) -> Option<String> {
+    for prefix in ["pub fn ", "pub struct ", "pub enum ", "pub mod "] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !name.is_empty() {
+                return Some(format!("{}{}", prefix.trim_end(), format!(" {}", name)));
+            }
+        }
+    }
+    if trimmed.starts_with('"') && trimmed.contains("=>") {
+        let cmd = trimmed.split('"').nth(1).unwrap_or("");
+        if !cmd.is_empty() && cmd.len() <= 24 {
+            return Some(format!("CLI `{}`", cmd));
+        }
+    }
+    None
 }
 
 impl DiffSurfaceAnalysis {
@@ -106,6 +168,14 @@ impl DiffSurfaceAnalysis {
                         } else {
                             analysis.modified_files.push(current_file.clone());
                         }
+                        analysis
+                            .file_deltas
+                            .entry(current_file.clone())
+                            .or_insert_with(|| FileDelta {
+                                path: current_file.clone(),
+                                is_new: is_new_file,
+                                ..Default::default()
+                            });
                     }
                 }
                 continue;
@@ -115,6 +185,35 @@ impl DiffSurfaceAnalysis {
                 analysis.added_loc += 1;
                 let trimmed = added.trim();
                 let is_test = is_test_file(&current_file);
+
+                if let Some(fd) = analysis.file_deltas.get_mut(&current_file) {
+                    fd.added_loc += 1;
+                    if !is_test {
+                        if let Some(sym) = extract_symbol_name(trimmed) {
+                            if !fd.symbols.contains(&sym) && fd.symbols.len() < 8 {
+                                fd.symbols.push(sym);
+                            }
+                        }
+                        if let Some(imp) = extract_crate_module_from_use(trimmed)
+                            .or_else(|| extract_agent_loop_module_from_use(trimmed))
+                        {
+                            if imp != current_file && !fd.imports.contains(&imp) {
+                                fd.imports.push(imp);
+                            }
+                        }
+                        for art in ["events.jsonl", "trace.jsonl", "metrics.json", "DECISION_PACKET.md"] {
+                            if trimmed.contains(art) {
+                                if trimmed.contains("read_to_string") || trimmed.contains("inspect") {
+                                    if !fd.artifacts_read.contains(&art.to_string()) {
+                                        fd.artifacts_read.push(art.to_string());
+                                    }
+                                } else if !fd.artifacts_written.contains(&art.to_string()) {
+                                    fd.artifacts_written.push(art.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
 
                 // 1. Public API / CLI surface deltas
                 if !is_test && analysis.api_delta_snippets.len() < 16 {
@@ -154,15 +253,17 @@ impl DiffSurfaceAnalysis {
                     }
                 }
 
-                // 3. Behavioral test evidence (test names + key assertions)
+                // 3. Behavioral test evidence
                 if is_test && analysis.test_behavior_snippets.len() < 14 {
                     if trimmed.starts_with("#[test]") {
                         saw_test_attr = true;
                     } else if saw_test_attr && trimmed.starts_with("fn ") {
                         saw_test_attr = false;
-                        analysis
-                            .test_behavior_snippets
-                            .push(format!("{} :: {}", current_file, trimmed.trim_end_matches('{').trim()));
+                        analysis.test_behavior_snippets.push(format!(
+                            "{} :: {}",
+                            current_file,
+                            trimmed.trim_end_matches('{').trim()
+                        ));
                     } else if trimmed.starts_with("test(") || trimmed.starts_with("it(") {
                         analysis
                             .test_behavior_snippets
@@ -175,6 +276,9 @@ impl DiffSurfaceAnalysis {
                 }
             } else if line.starts_with('-') {
                 analysis.removed_loc += 1;
+                if let Some(fd) = analysis.file_deltas.get_mut(&current_file) {
+                    fd.removed_loc += 1;
+                }
             }
         }
 
@@ -205,6 +309,144 @@ impl DiffSurfaceAnalysis {
 
         analysis
     }
+}
+
+fn extract_why_from_spec(spec_text: &str, slices: &[SliceSummary]) -> (String, Vec<String>, Vec<String>) {
+    let mut goal = String::new();
+    let mut questions = Vec::new();
+    let mut matched_reqs = Vec::new();
+    let req_ids: BTreeSet<&str> = slices
+        .iter()
+        .flat_map(|s| s.requirements.iter().map(|r| r.as_str()))
+        .collect();
+
+    let mut in_questions = false;
+    for line in spec_text.lines() {
+        let t = line.trim();
+        if goal.is_empty() && t.starts_with("# ") {
+            goal = t.trim_start_matches("# ").trim().to_string();
+            continue;
+        }
+        if t.starts_with("## ") {
+            let l = t.to_ascii_lowercase();
+            in_questions = l.contains("question") || l.contains("problem") || l.contains("why");
+            continue;
+        }
+        if in_questions && !t.is_empty() && questions.len() < 4 {
+            questions.push(t.to_string());
+        }
+        for rid in &req_ids {
+            if t.contains(rid) && !matched_reqs.contains(&t.to_string()) {
+                matched_reqs.push(t.to_string());
+            }
+        }
+    }
+    if goal.is_empty() {
+        goal = "Autonomous change against frozen SPEC.md".into();
+    }
+    (goal, questions, matched_reqs)
+}
+
+fn mermaid_id(path: &str) -> String {
+    path.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect()
+}
+
+fn build_mermaid_diagrams(surface: &DiffSurfaceAnalysis) -> (String, Option<String>) {
+    let prod_files: Vec<&FileDelta> = surface
+        .file_deltas
+        .values()
+        .filter(|fd| !is_test_file(&fd.path) && !fd.path.ends_with(".md"))
+        .collect();
+
+    // 1. Architecture Delta Flowchart (flowchart LR)
+    let mut fc = vec![
+        "```mermaid".to_string(),
+        "flowchart LR".to_string(),
+        "  classDef added fill:#d4edda,stroke:#28a745,color:#155724".to_string(),
+        "  classDef modified fill:#fff3cd,stroke:#d39e00,color:#856404".to_string(),
+        "  classDef artifact fill:#d1ecf1,stroke:#17a2b8,color:#0c5460".to_string(),
+    ];
+
+    let mut prod_set: BTreeSet<&str> = BTreeSet::new();
+    let mut artifacts: BTreeSet<String> = BTreeSet::new();
+
+    for fd in &prod_files {
+        prod_set.insert(fd.path.as_str());
+        let id = mermaid_id(&fd.path);
+        let tag = if fd.is_new { "NEW" } else { "MOD" };
+        let cls = if fd.is_new { "added" } else { "modified" };
+        fc.push(format!(
+            "  {}[\"{} [{} +{} / -{}]\"]:::{}",
+            id, fd.path, tag, fd.added_loc, fd.removed_loc, cls
+        ));
+        for a in &fd.artifacts_written {
+            artifacts.insert(a.clone());
+        }
+        for a in &fd.artifacts_read {
+            artifacts.insert(a.clone());
+        }
+    }
+
+    for art in &artifacts {
+        let aid = mermaid_id(&format!("art_{}", art));
+        fc.push(format!("  {}[(\"{}\")]:::artifact", aid, art));
+    }
+
+    let mut edges: BTreeSet<String> = BTreeSet::new();
+    for fd in &prod_files {
+        let from = mermaid_id(&fd.path);
+        for imp in &fd.imports {
+            if prod_set.contains(imp.as_str()) {
+                edges.insert(format!("  {} -->|uses| {}", from, mermaid_id(imp)));
+            }
+        }
+        for art in &fd.artifacts_written {
+            let aid = mermaid_id(&format!("art_{}", art));
+            edges.insert(format!("  {} -->|writes| {}", from, aid));
+        }
+        for art in &fd.artifacts_read {
+            let aid = mermaid_id(&format!("art_{}", art));
+            edges.insert(format!("  {} -->|reads| {}", aid, from));
+        }
+    }
+    for e in &edges {
+        fc.push(e.clone());
+    }
+    fc.push("```".to_string());
+
+    // 2. Conditional Sequence Diagram when >= 3 production modules interact via edges
+    let seq = if prod_files.len() >= 3 && !edges.is_empty() {
+        let mut s = vec!["```mermaid".to_string(), "sequenceDiagram".to_string()];
+        let mut seq_lines: Vec<String> = Vec::new();
+        for fd in &prod_files {
+            let src_name = fd.path.rsplit('/').next().unwrap_or(&fd.path);
+            for imp in &fd.imports {
+                if prod_set.contains(imp.as_str()) {
+                    let dst_name = imp.rsplit('/').next().unwrap_or(imp);
+                    seq_lines.push(format!("  {}->>{}: calls / imports", src_name, dst_name));
+                }
+            }
+            for art in &fd.artifacts_written {
+                seq_lines.push(format!("  {}->>TelemetryStore: writes {}", src_name, art));
+            }
+            for art in &fd.artifacts_read {
+                seq_lines.push(format!("  TelemetryStore-->>{}: reads {}", src_name, art));
+            }
+        }
+        if seq_lines.is_empty() {
+            None
+        } else {
+            s.extend(seq_lines);
+            s.push("```".to_string());
+            Some(s.join("\n"))
+        }
+    } else {
+        None
+    };
+
+    (fc.join("\n"), seq)
 }
 
 pub fn build_dod_checklist_with_surface(
@@ -275,7 +517,6 @@ pub fn build_dod_checklist_with_surface(
             .all(|s| s.red_exit_code == 1 && s.green_exit_code == 0);
 
     vec![
-        // Correctness (5)
         auto(
             "Correctness",
             "All acceptance criteria for the task are met",
@@ -333,12 +574,11 @@ pub fn build_dod_checklist_with_surface(
                 test_audit.map(|a| a.verdict.as_str()).unwrap_or("MISSING")
             ),
         ),
-        // Quality (5)
         human(
             "Quality",
             "Code reveals intent through naming and structure",
             format!(
-                "Card #1/#5 spot-check (advisory: code-reviewer={})",
+                "Card #1 spot-check (advisory: code-reviewer={})",
                 code_audit.map(|a| a.verdict.as_str()).unwrap_or("MISSING")
             ),
         ),
@@ -391,7 +631,6 @@ pub fn build_dod_checklist_with_surface(
                 "No lint/format command gate configured — human verifies formatting & lint".into(),
             ),
         },
-        // Integration (3)
         match integration_gate {
             Some(ig) => auto(
                 "Integration",
@@ -434,7 +673,6 @@ pub fn build_dod_checklist_with_surface(
                 ),
             )
         },
-        // Documentation (3)
         human(
             "Documentation",
             "Public interfaces, APIs, and user-facing behavior documented",
@@ -462,7 +700,6 @@ pub fn build_dod_checklist_with_surface(
                 "0 .md/doc files modified in diff".into(),
             )
         },
-        // Ship-readiness (4)
         match semgrep_gate {
             Some(sg) => auto(
                 "Ship-readiness",
@@ -518,6 +755,28 @@ pub fn build_dod_checklist(summary: &RunSummary) -> Vec<DoDItem> {
     build_dod_checklist_with_surface(summary, &surface)
 }
 
+pub fn update_runs_index(runs_root: &Path, run_id: &str, verdict: &str, branch: &str, artifact_name: &str) {
+    let _ = fs::create_dir_all(runs_root);
+    let index_path = runs_root.join("INDEX.md");
+    let header = "# Autonomous Loop Runs\n\n| Run ID | Verdict | Branch | Artifact |\n|--------|---------|--------|----------|\n";
+    let mut existing_rows: Vec<String> = fs::read_to_string(&index_path)
+        .ok()
+        .map(|s| {
+            s.lines()
+                .filter(|l| l.starts_with("| `") && !l.contains(&format!("| `{}` |", run_id)))
+                .map(|l| l.to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    let new_row = format!(
+        "| `{}` | **{}** | `{}` | [{}](./{}/{}) |",
+        run_id, verdict, branch, artifact_name, run_id, artifact_name
+    );
+    existing_rows.insert(0, new_row);
+    let content = format!("{}{}\n", header, existing_rows.join("\n"));
+    let _ = fs::write(index_path, content);
+}
+
 pub fn write_decision_packet(out_dir: &Path, summary: &RunSummary) -> DecisionPacketOutput {
     let surface = DiffSurfaceAnalysis::analyze(&summary.diff_text, &summary.touched_files);
     let dod = build_dod_checklist_with_surface(summary, &surface);
@@ -538,22 +797,15 @@ pub fn write_decision_packet(out_dir: &Path, summary: &RunSummary) -> DecisionPa
     };
 
     let total_retries: usize = summary.slices.iter().map(|s| s.retries).sum();
-    let gates_passed = summary
-        .final_gates
-        .results
-        .iter()
-        .filter(|g| g.exit_code == 0)
-        .count();
-    let auditors_approved = summary
-        .audit
-        .reports
-        .iter()
-        .filter(|r| r.verdict == "APPROVE")
-        .count();
+    let gates_passed = summary.final_gates.results.iter().filter(|g| g.exit_code == 0).count();
+    let auditors_approved = summary.audit.reports.iter().filter(|r| r.verdict == "APPROVE").count();
 
-    // Build concrete Guided Sign-Off Cards (3-5 cards max, each with inline micro-evidence)
+    let (spec_goal, spec_questions, spec_reqs) =
+        extract_why_from_spec(&summary.spec_text, &summary.slices);
+    let (arch_diagram, seq_diagram) = build_mermaid_diagrams(&surface);
+
+    // Build Guided Sign-Off Cards (3-4 cards max)
     let mut cards: Vec<(String, String, Vec<String>, String)> = Vec::new();
-
     if !surface.api_delta_snippets.is_empty() {
         cards.push((
             "Public API & CLI Surface".into(),
@@ -602,27 +854,21 @@ pub fn write_decision_packet(out_dir: &Path, summary: &RunSummary) -> DecisionPa
     } else {
         "0 `.md` documentation files were modified. Is deferring README/ADR updates acceptable for this merge?".into()
     };
-    let doc_evidence = vec![format!(
-        "Added files ({}): {}",
-        surface.added_files.len(),
-        if surface.added_files.is_empty() {
-            "none".into()
-        } else {
-            surface.added_files.join(", ")
-        }
-    ), format!(
-        "Modified existing files ({}): {}",
-        surface.modified_files.len(),
-        if surface.modified_files.is_empty() {
-            "none".into()
-        } else {
-            surface.modified_files.join(", ")
-        }
-    )];
     cards.push((
         "Documentation & Blast Radius".into(),
         doc_q,
-        doc_evidence,
+        vec![
+            format!(
+                "Added files ({}): {}",
+                surface.added_files.len(),
+                if surface.added_files.is_empty() { "none".into() } else { surface.added_files.join(", ") }
+            ),
+            format!(
+                "Modified existing files ({}): {}",
+                surface.modified_files.len(),
+                if surface.modified_files.is_empty() { "none".into() } else { surface.modified_files.join(", ") }
+            ),
+        ],
         "APPROVE blast radius & documentation scope".into(),
     ));
 
@@ -640,30 +886,16 @@ pub fn write_decision_packet(out_dir: &Path, summary: &RunSummary) -> DecisionPa
     md.push(String::new());
     md.push(format!(
         "> **Verdict:** **{}** · **{}** human decision(s) required (`{}` auto-passed, `{}` auto-N/A, `{}` blocking)",
-        recommended_verdict,
-        cards.len(),
-        auto_pass,
-        auto_na,
-        auto_failures
+        recommended_verdict, cards.len(), auto_pass, auto_na, auto_failures
     ));
     md.push(String::new());
     md.push(format!(
         "- **Automation (Dark Cockpit):** `{}/{}` gates PASS · `{}/{}` auditors APPROVE · `{}` retries · `{}` mid-loop interventions · `{}ms`",
-        gates_passed,
-        summary.final_gates.results.len(),
-        auditors_approved,
-        summary.audit.reports.len(),
-        total_retries,
-        summary.human_interventions,
-        summary.duration_ms
+        gates_passed, summary.final_gates.results.len(), auditors_approved, summary.audit.reports.len(), total_retries, summary.human_interventions, summary.duration_ms
     ));
     md.push(format!(
         "- **Blast Radius:** `+{} / -{} LOC` across `{} new` and `{} modified` file(s) on `{}` (`main` untouched)",
-        surface.added_loc,
-        surface.removed_loc,
-        surface.added_files.len(),
-        surface.modified_files.len(),
-        summary.branch
+        surface.added_loc, surface.removed_loc, surface.added_files.len(), surface.modified_files.len(), summary.branch
     ));
     md.push(format!(
         "- **Telemetry:** `events.jsonl`, `trace.jsonl`, `metrics.json` (`agent-loop inspect --run {}`)",
@@ -671,7 +903,67 @@ pub fn write_decision_packet(out_dir: &Path, summary: &RunSummary) -> DecisionPa
     ));
     md.push(String::new());
 
-    // TIER 2: 3-minute Guided Sign-Off (inline micro-evidence, zero manual git diff needed)
+    // TIER 1.5: Change Briefing (WHY · WHAT · HOW + Mermaid Architecture Delta)
+    md.push("## Change Briefing (WHY · WHAT · HOW)".to_string());
+    md.push(String::new());
+    md.push(format!("### WHY — Goal & Frozen Requirements (`{}`)", spec_goal));
+    if !spec_questions.is_empty() {
+        for q in &spec_questions {
+            md.push(format!("- {}", q));
+        }
+    }
+    if !spec_reqs.is_empty() {
+        for r in &spec_reqs {
+            md.push(format!("- {}", r.trim_start_matches("- ")));
+        }
+    }
+    md.push(String::new());
+
+    md.push("### WHAT — Capabilities Delivered by Slice".to_string());
+    for s in &summary.slices {
+        let sha7: String = s.commit_sha.chars().take(7).collect();
+        md.push(format!(
+            "- **`{}`** ({}, `{}`): {} — verified by `{}` (`red={} -> green={}`)",
+            s.id,
+            s.requirements.join(", "),
+            sha7,
+            s.title,
+            s.acceptance_test,
+            s.red_exit_code,
+            s.green_exit_code
+        ));
+    }
+    md.push(String::new());
+
+    md.push("### HOW — Architecture Delta & Data Flow".to_string());
+    md.push(String::new());
+    md.push("| Module | Status | Delta | Key Added Symbols / CLI |".to_string());
+    md.push("|--------|--------|-------|-------------------------|".to_string());
+    for fd in surface
+        .file_deltas
+        .values()
+        .filter(|fd| !is_test_file(&fd.path) && !fd.path.ends_with(".md"))
+    {
+        let status = if fd.is_new { "NEW" } else { "MODIFIED" };
+        let syms = if fd.symbols.is_empty() {
+            "wiring / instrumentation".into()
+        } else {
+            fd.symbols.join(", ")
+        };
+        md.push(format!(
+            "| `{}` | {} | `+{}/-{}` | {} |",
+            fd.path, status, fd.added_loc, fd.removed_loc, syms
+        ));
+    }
+    md.push(String::new());
+    md.push(arch_diagram);
+    if let Some(seq) = seq_diagram {
+        md.push(String::new());
+        md.push(seq);
+    }
+    md.push(String::new());
+
+    // TIER 2: 3-minute Guided Sign-Off
     md.push("## Guided Human Sign-Off".to_string());
     md.push(String::new());
     for (idx, (title, question, evidence_lines, action)) in cards.iter().enumerate() {
@@ -689,17 +981,11 @@ pub fn write_decision_packet(out_dir: &Path, summary: &RunSummary) -> DecisionPa
 
     md.push("## Final Decision".to_string());
     md.push(String::new());
-    md.push(format!(
-        "- [ ] **SHIP:** `git merge --no-ff {}`",
-        summary.branch
-    ));
-    md.push(format!(
-        "- [ ] **BLOCK / ROLLBACK:** `{}`",
-        summary.rollback_command
-    ));
+    md.push(format!("- [ ] **SHIP:** `git merge --no-ff {}`", summary.branch));
+    md.push(format!("- [ ] **BLOCK / ROLLBACK:** `{}`", summary.rollback_command));
     md.push(String::new());
 
-    // TIER 3: Collapsible Full Audit Appendix (preserves all 20 DoD items & raw gate evidence)
+    // TIER 3: Collapsible Full Audit Appendix
     md.push("<details>".to_string());
     md.push(format!(
         "<summary>Full Audit Appendix (20/20 DoD Map · {} Raw Gates · {} Auditors · Commits & Diff Stat)</summary>",
@@ -709,14 +995,9 @@ pub fn write_decision_packet(out_dir: &Path, summary: &RunSummary) -> DecisionPa
     md.push(String::new());
     md.push(format!(
         "- **Contract Lock SHA-256:** SPEC=`{}` CONSTRAINTS=`{}` TASKS=`{}`",
-        short("SPEC.md"),
-        short("CONSTRAINTS.md"),
-        short("TASKS.json")
+        short("SPEC.md"), short("CONSTRAINTS.md"), short("TASKS.json")
     ));
-    md.push(format!(
-        "- **Doubt-driven notes:** {}",
-        summary.doubt_notes.join(" | ")
-    ));
+    md.push(format!("- **Doubt-driven notes:** {}", summary.doubt_notes.join(" | ")));
     md.push(String::new());
     md.push("### 1. Requirement-to-Test Matrix".to_string());
     md.push(String::new());
@@ -726,13 +1007,7 @@ pub fn write_decision_packet(out_dir: &Path, summary: &RunSummary) -> DecisionPa
         let sha8: String = s.commit_sha.chars().take(8).collect();
         md.push(format!(
             "| `{}` | {} | `{}` | red=`{}` -> green=`{}` | {} | `{}` |",
-            s.id,
-            s.requirements.join(", "),
-            s.acceptance_test,
-            s.red_exit_code,
-            s.green_exit_code,
-            s.retries,
-            sha8
+            s.id, s.requirements.join(", "), s.acceptance_test, s.red_exit_code, s.green_exit_code, s.retries, sha8
         ));
     }
     md.push(String::new());
@@ -754,10 +1029,7 @@ pub fn write_decision_packet(out_dir: &Path, summary: &RunSummary) -> DecisionPa
     for r in &summary.audit.reports {
         md.push(format!(
             "| `{}` | {} | {} | {} |",
-            r.persona,
-            r.verdict,
-            r.blocking_count,
-            r.findings.len()
+            r.persona, r.verdict, r.blocking_count, r.findings.len()
         ));
     }
     md.push(String::new());
@@ -775,19 +1047,11 @@ pub fn write_decision_packet(out_dir: &Path, summary: &RunSummary) -> DecisionPa
     md.push("### 5. Atomic Commits & Diff Stats".to_string());
     md.push(String::new());
     md.push("```text".to_string());
-    md.push(if summary.git_log.is_empty() {
-        "(no commits)".into()
-    } else {
-        summary.git_log.clone()
-    });
+    md.push(if summary.git_log.is_empty() { "(no commits)".into() } else { summary.git_log.clone() });
     md.push("```".to_string());
     md.push(String::new());
     md.push("```text".to_string());
-    md.push(if summary.diff_stat.is_empty() {
-        "(no diff)".into()
-    } else {
-        summary.diff_stat.clone()
-    });
+    md.push(if summary.diff_stat.is_empty() { "(no diff)".into() } else { summary.diff_stat.clone() });
     md.push("```".to_string());
     md.push(String::new());
     md.push("</details>".to_string());
@@ -798,19 +1062,17 @@ pub fn write_decision_packet(out_dir: &Path, summary: &RunSummary) -> DecisionPa
     let _ = fs::write(&md_path, md.join("\n") + "\n");
 
     let mut root = BTreeMap::new();
-    root.insert(
-        "recommendedVerdict".into(),
-        JsonValue::String(recommended_verdict.clone()),
-    );
+    root.insert("recommendedVerdict".into(), JsonValue::String(recommended_verdict.clone()));
     root.insert("runId".into(), JsonValue::String(summary.run_id.clone()));
     root.insert("branch".into(), JsonValue::String(summary.branch.clone()));
-    root.insert(
-        "humanInterventions".into(),
-        JsonValue::Number(summary.human_interventions as f64),
-    );
+    root.insert("humanInterventions".into(), JsonValue::Number(summary.human_interventions as f64));
     root.insert("humanSignOffCards".into(), JsonValue::Number(cards.len() as f64));
     root.insert("dodCount".into(), JsonValue::Number(dod.len() as f64));
     let _ = fs::write(&json_path, JsonValue::Object(root).to_json_string() + "\n");
+
+    if let Some(runs_root) = out_dir.parent() {
+        update_runs_index(runs_root, &summary.run_id, &recommended_verdict, &summary.branch, "DECISION_PACKET.md");
+    }
 
     DecisionPacketOutput {
         md_path,
@@ -831,27 +1093,19 @@ pub fn write_escalation_report(
 ) -> PathBuf {
     let _ = fs::create_dir_all(out_dir);
     let mut lines = vec![
-        "# Autonomous Loop Escalation Report".to_string(),
+        format!("# Autonomous Loop Escalation Report — `{}`", run_id),
         String::new(),
         format!("- **Run ID:** `{}`", run_id),
         format!("- **Halt Code:** `{}`", code),
         format!("- **Reason:** {}", reason),
         format!(
             "- **Committed Slices Before Halt:** {}",
-            if committed_slices.is_empty() {
-                "none".into()
-            } else {
-                committed_slices.join(", ")
-            }
+            if committed_slices.is_empty() { "none".into() } else { committed_slices.join(", ") }
         ),
         "- **Action Required:** Human intervention required before resuming.".to_string(),
         format!(
             "- **Rollback Command:** `{}`",
-            if rollback_command.is_empty() {
-                "git status"
-            } else {
-                rollback_command
-            }
+            if rollback_command.is_empty() { "git status" } else { rollback_command }
         ),
         String::new(),
         "## Details".to_string(),
@@ -866,5 +1120,8 @@ pub fn write_escalation_report(
     }
     let p = out_dir.join("ESCALATION.md");
     let _ = fs::write(&p, lines.join("\n") + "\n");
+    if let Some(runs_root) = out_dir.parent() {
+        update_runs_index(runs_root, run_id, &format!("ESCALATED:{}", code), &format!("loop/{}", run_id), "ESCALATION.md");
+    }
     p
 }
