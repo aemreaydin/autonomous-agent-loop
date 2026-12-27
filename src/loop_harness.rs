@@ -14,7 +14,10 @@ use crate::decision_packet::{
 use crate::gates::{
     run_all_gates, run_command_gate, AllGatesConfig, CommandGateSpec, ScannerGateSpec,
 };
-use crate::json::parse_json;
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use crate::json::{parse_json, JsonValue};
+use crate::observability::TelemetryRecorder;
 
 const MAX_PAYLOAD_BYTES: usize = 64_000;
 
@@ -92,6 +95,7 @@ pub struct LoopConfig {
     pub scanners: Vec<ScannerGateSpec>,
     pub scanner_report_dir: Option<PathBuf>,
     pub keep_worktree: bool,
+    pub entry_point: String,
 }
 
 impl LoopConfig {
@@ -109,6 +113,7 @@ impl LoopConfig {
             scanners: vec![],
             scanner_report_dir: None,
             keep_worktree: true,
+            entry_point: "library".into(),
         }
     }
 }
@@ -274,8 +279,16 @@ pub fn run_autonomous_loop(
 
     let artifacts_dir = cfg.repo_dir.join(".loop").join("runs").join(&run_id);
     let _ = fs::create_dir_all(&artifacts_dir);
+    let telemetry = RefCell::new(TelemetryRecorder::new(&artifacts_dir, &run_id, &cfg.entry_point));
+    telemetry.borrow_mut().record_event("info", "run_started", None, BTreeMap::new());
+    let root_span = telemetry.borrow_mut().start_span("run", None, None);
 
     let escalate_early = |code: &str, exit_code: i32, reason: String, details: Vec<String>| {
+        let mut f = BTreeMap::new();
+        f.insert("haltCode".into(), JsonValue::String(code.into()));
+        f.insert("reason".into(), JsonValue::String(reason.clone()));
+        telemetry.borrow_mut().record_event("error", "circuit_breaker_tripped", None, f);
+        telemetry.borrow().flush_metrics();
         let esc = write_escalation_report(&artifacts_dir, &run_id, code, &reason, &details, "", &[]);
         LoopOutcome {
             status: "ESCALATED".into(),
@@ -414,6 +427,11 @@ pub fn run_autonomous_loop(
                      details: Vec<String>,
                      summaries: &[SliceSummary]|
      -> LoopOutcome {
+        let mut f = BTreeMap::new();
+        f.insert("haltCode".into(), JsonValue::String(code.into()));
+        f.insert("reason".into(), JsonValue::String(reason.clone()));
+        telemetry.borrow_mut().record_event("error", "circuit_breaker_tripped", None, f);
+        telemetry.borrow().flush_metrics();
         let committed: Vec<String> = summaries.iter().map(|s| s.id.clone()).collect();
         let esc = write_escalation_report(
             &artifacts_dir,
@@ -528,6 +546,7 @@ pub fn run_autonomous_loop(
                 return fail_loop("STAGE_CAP", "Stage invocation cap exceeded".into(), vec![], &slice_summaries);
             }
             stage_invocations += 1;
+            let res_span = telemetry.borrow_mut().start_span("research", Some(&slice.id), Some(&root_span.span_id));
             let raw_digest = match worker.research(&worktree_dir, slice, &spec_text, &constraints_text) {
                 Ok(d) => d,
                 Err(e) => return fail_loop("RESEARCH_ERROR", e, vec![], &slice_summaries),
@@ -543,6 +562,7 @@ pub fn run_autonomous_loop(
                 );
             }
             research_digest = truncate_payload(&raw_digest);
+            telemetry.borrow_mut().finish_span(res_span, "ok", Some(0), "research digest produced");
             research_completed = true;
         }
 
@@ -557,6 +577,7 @@ pub fn run_autonomous_loop(
 
             // Stage A: TDD RED
             if red_exit_code != Some(1) {
+                let red_span = telemetry.borrow_mut().start_span("tdd_red", Some(&slice.id), Some(&root_span.span_id));
                 if let Err(e) = worker.write_test(
                     &worktree_dir,
                     slice,
@@ -603,6 +624,8 @@ pub fn run_autonomous_loop(
                     remaining_ms().min(60_000),
                 );
                 red_exit_code = Some(red_gate.exit_code);
+                telemetry.borrow_mut().record_gate(&red_gate.name, red_gate.exit_code, 0);
+                telemetry.borrow_mut().finish_span(red_span, if red_gate.exit_code == 1 { "ok" } else { "error" }, Some(red_gate.exit_code), &red_gate.message);
                 if red_gate.exit_code == 0 && !slice.allow_already_green {
                     let _ = rollback_uncommitted();
                     return fail_loop(
@@ -628,6 +651,7 @@ pub fn run_autonomous_loop(
 
             // Stage B: incremental-implementation (GREEN)
             stage_invocations += 1;
+            let impl_span = telemetry.borrow_mut().start_span("implement", Some(&slice.id), Some(&root_span.span_id));
             if let Err(e) = worker.implement(
                 &worktree_dir,
                 slice,
@@ -642,6 +666,7 @@ pub fn run_autonomous_loop(
             }
 
             // Stage C: verify acceptance test + all fail-closed gates
+            telemetry.borrow_mut().finish_span(impl_span, "ok", Some(0), "implementation step finished");
             let gate_res = verify_slice_and_gates(
                 Some(slice),
                 "HEAD",
@@ -655,6 +680,7 @@ pub fn run_autonomous_loop(
                 .map(|r| r.exit_code)
                 .unwrap_or(2);
 
+            for gr in &gate_res.results { telemetry.borrow_mut().record_gate(&gr.name, gr.exit_code, 0); }
             let failed: Vec<_> = gate_res.results.iter().filter(|r| r.exit_code != 0).collect();
 
             if failed.is_empty() {
@@ -921,6 +947,7 @@ pub fn run_autonomous_loop(
             Err(e) => return fail_loop("INCOMPLETE_EVIDENCE", e, vec![], &slice_summaries),
         };
 
+        for rep in &audit_res.reports { telemetry.borrow_mut().record_auditor(&rep.persona, &rep.verdict, rep.blocking_count, 0); }
         if audit_res.passed {
             final_audit = audit_res;
             break;
@@ -1057,6 +1084,9 @@ pub fn run_autonomous_loop(
         duration_ms: start.elapsed().as_millis(),
     };
 
+    telemetry.borrow_mut().finish_span(root_span, "ok", Some(0), "run ready for human decision");
+    telemetry.borrow_mut().record_event("info", "run_finished", None, BTreeMap::new());
+    telemetry.borrow().flush_metrics();
     let packet = write_decision_packet(&artifacts_dir, &run_summary);
 
     if !cfg.keep_worktree {
