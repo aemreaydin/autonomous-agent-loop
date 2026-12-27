@@ -8,3 +8,4 @@ pub mod loop_harness;
 pub mod sha256;
 pub mod observability;
 pub mod inspect;
+pub mod skill_installer;
