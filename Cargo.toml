@@ -1,0 +1,7 @@
+[package]
+name = "agent-loop"
+version = "1.0.0"
+edition = "2021"
+description = "Deterministic closed-loop harness around the agent-skills plugin with front-door contract freeze and back-door decision packet."
+
+[dependencies]

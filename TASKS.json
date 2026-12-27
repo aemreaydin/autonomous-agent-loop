@@ -1,0 +1,25 @@
+{
+  "slices": [
+    {
+      "id": "slice-1-telemetry-core",
+      "title": "Add zero-dependency TelemetryRecorder for events.jsonl, trace.jsonl, and RED metrics.json",
+      "requirements": ["REQ-OBS-1", "REQ-OBS-2"],
+      "acceptanceTest": "cargo test --test observability_telemetry",
+      "allowedPaths": ["src/observability.rs", "src/lib.rs", "tests/observability_telemetry.rs"]
+    },
+    {
+      "id": "slice-2-loop-instrumentation",
+      "title": "Instrument run_autonomous_loop with structured events, spans, and RED metrics",
+      "requirements": ["REQ-OBS-3"],
+      "acceptanceTest": "cargo test --test observability_loop",
+      "allowedPaths": ["src/loop_harness.rs", "src/decision_packet.rs", "tests/observability_loop.rs"]
+    },
+    {
+      "id": "slice-3-inspect-cli",
+      "title": "Add agent-loop inspect CLI command for human and agent run investigation",
+      "requirements": ["REQ-OBS-4"],
+      "acceptanceTest": "cargo test --test observability_inspect",
+      "allowedPaths": ["src/inspect.rs", "src/lib.rs", "src/main.rs", "tests/observability_inspect.rs"]
+    }
+  ]
+}

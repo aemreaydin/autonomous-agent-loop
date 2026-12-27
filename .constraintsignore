@@ -1,0 +1,3 @@
+# Files containing intentional pattern definitions or negative test trap fixtures
+src/gates.rs
+tests/traps_and_conformance.rs
