@@ -6,3 +6,5 @@ pub mod gates;
 pub mod json;
 pub mod loop_harness;
 pub mod sha256;
+pub mod observability;
+pub mod inspect;

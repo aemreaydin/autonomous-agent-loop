@@ -5,6 +5,7 @@ use std::process;
 use agent_loop::cli_adapter::{CliAuditorRunner, CliDoubtReviewer, CliWorker};
 use agent_loop::contract::{freeze_front_door_contract, verify_contract_lock};
 use agent_loop::gates::{run_all_gates, run_scanner_quality_gate, AllGatesConfig, CommandGateSpec};
+use agent_loop::inspect::{inspect_run, render_inspect_json, render_inspect_text, InspectOptions};
 use agent_loop::loop_harness::{run_autonomous_loop, LoopConfig};
 
 fn arg_val(args: &[String], flag: &str) -> Option<String> {
@@ -96,6 +97,7 @@ fn main() {
                 process::exit(2);
             };
             let mut cfg = LoopConfig::new(repo_dir);
+            cfg.entry_point = "cli".into();
             if let Some(tc) = arg_val(rest, "--test-cmd") {
                 cfg.gate_commands.push(CommandGateSpec {
                     name: "tests".into(),
@@ -137,6 +139,27 @@ fn main() {
                 println!("escalation={}", e.display());
             }
             process::exit(outcome.exit_code);
+        }
+        "inspect" => {
+            let opts = InspectOptions {
+                run_id: arg_val(rest, "--run"),
+                stage_filter: arg_val(rest, "--stage"),
+                failures_only: rest.iter().any(|a| a == "--failures-only"),
+            };
+            match inspect_run(&repo_dir, &opts) {
+                Ok(report) => {
+                    if rest.iter().any(|a| a == "--json") {
+                        println!("{}", render_inspect_json(&report));
+                    } else {
+                        println!("{}", render_inspect_text(&report));
+                    }
+                    process::exit(0);
+                }
+                Err(e) => {
+                    eprintln!("inspect error: {}", e);
+                    process::exit(2);
+                }
+            }
         }
         other => {
             eprintln!("Unknown subcommand: {}", other);
