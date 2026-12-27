@@ -973,6 +973,13 @@ pub fn run_autonomous_loop(
     let range = format!("{}..HEAD", base_sha);
     let git_log = git(&worktree_dir, &["log", "--oneline", &range]).stdout;
     let diff_stat = git(&worktree_dir, &["diff", "--stat", &range]).stdout;
+    let diff_text = git(&worktree_dir, &["diff", "--no-renames", &range]).stdout;
+    let touched_files: Vec<String> = git(&worktree_dir, &["diff", "--name-only", "--no-renames", &range])
+        .stdout
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
 
     let run_summary = RunSummary {
         run_id: run_id.clone(),
@@ -987,6 +994,8 @@ pub fn run_autonomous_loop(
         audit: final_audit,
         git_log,
         diff_stat,
+        diff_text,
+        touched_files,
         rollback_command: rollback_cmd,
         doubt_notes,
         duration_ms: start.elapsed().as_millis(),
